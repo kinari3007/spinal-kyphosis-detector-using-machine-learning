@@ -1,201 +1,159 @@
 #!/usr/bin/env python3
 """
-FastAPI backend for Kyphosis prediction web application.
+FastAPI backend for the Kyphosis Prediction web application.
 
-This API provides endpoints for health checks and kyphosis prediction
-using a pre-trained Decision Tree model.
+Endpoints:
+  GET  /          - API info
+  GET  /health    - health check
+  POST /predict   - run inference with the trained Decision Tree
+  GET  /metrics   - real model performance metrics (from metrics.json)
+  GET  /docs      - auto-generated Swagger UI
 """
 
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, validator
+import json
+import os
 import joblib
 import numpy as np
-import os
-from typing import Dict, Any
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 
-# Initialize FastAPI app
+# ── App setup ──────────────────────────────────────────────────────────────────
 app = FastAPI(
     title="Kyphosis Prediction API",
-    description="A simple API to predict spinal kyphosis based on patient data",
-    version="1.0.0"
+    description="Predicts post-surgical spinal kyphosis risk using a Decision Tree classifier.",
+    version="1.0.0",
 )
 
-# Configure CORS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # In production, specify exact origins
+    allow_origins=["*"],        # lock down to specific origins in production
     allow_credentials=True,
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
 
-# Global variable to store the loaded model
-model = None
+# ── Resolve paths relative to this file so the server can be started from any cwd
+BACKEND_DIR  = os.path.dirname(os.path.abspath(__file__))
+MODEL_PATH   = os.path.join(BACKEND_DIR, "model.pkl")
+METRICS_PATH = os.path.join(BACKEND_DIR, "metrics.json")
 
-# Pydantic models for request/response validation
+# ── Global state ───────────────────────────────────────────────────────────────
+model         = None
+model_metrics = None
+
+
+# ── Pydantic models ────────────────────────────────────────────────────────────
 class PredictionRequest(BaseModel):
-    age: int = Field(..., description="Patient age in months", gt=0, le=250)
-    number: int = Field(..., description="Number of vertebrae involved", gt=0, le=20)
-    start: int = Field(..., description="Topmost vertebra level operated on", gt=0, le=20)
-    
-    @validator('age')
-    def validate_age(cls, v):
-        if v <= 0 or v > 250:
-            raise ValueError('Age must be between 1 and 250 months')
-        return v
-    
-    @validator('number')
-    def validate_number(cls, v):
-        if v <= 0 or v > 20:
-            raise ValueError('Number of vertebrae must be between 1 and 20')
-        return v
-    
-    @validator('start')
-    def validate_start(cls, v):
-        if v <= 0 or v > 20:
-            raise ValueError('Start vertebra level must be between 1 and 20')
-        return v
+    age:    int = Field(..., gt=0, le=250,  description="Patient age in months (1–250)")
+    number: int = Field(..., gt=0, le=20,   description="Number of vertebrae involved (1–20)")
+    start:  int = Field(..., gt=0, le=20,   description="Topmost vertebra level operated on (1–20)")
+
+    model_config = {"json_schema_extra": {"example": {"age": 71, "number": 3, "start": 5}}}
+
 
 class PredictionResponse(BaseModel):
-    prediction: str = Field(..., description="Prediction result: 'present' or 'absent'")
-    confidence: float = Field(..., description="Confidence score between 0 and 1")
+    prediction: str   = Field(..., description="'present' or 'absent'")
+    confidence: float = Field(..., description="Probability of the predicted class (0–1)")
+
 
 class HealthResponse(BaseModel):
-    status: str
+    status:  str
     message: str
 
+
 class MetricsResponse(BaseModel):
-    accuracy: float
+    accuracy:  float
     precision: float
-    recall: float
-    f1_score: float
+    recall:    float
+    f1_score:  float
 
-def load_model():
-    """Load the pre-trained model from disk."""
-    global model
-    model_path = "model.pkl"
-    
-    if not os.path.exists(model_path):
+
+# ── Startup ────────────────────────────────────────────────────────────────────
+def load_artifacts() -> None:
+    """Load model.pkl and metrics.json once at startup."""
+    global model, model_metrics
+
+    if not os.path.exists(MODEL_PATH):
         raise FileNotFoundError(
-            f"Model file '{model_path}' not found. Please run train_model.py first."
+            f"model.pkl not found at {MODEL_PATH}. "
+            "Run train_model.ipynb first to generate it."
         )
-    
-    try:
-        model = joblib.load(model_path)
-        print(f"Model loaded successfully from {model_path}")
-    except Exception as e:
-        raise RuntimeError(f"Failed to load model: {e}")
+    model = joblib.load(MODEL_PATH)
+    print(f"✓ Model loaded from {MODEL_PATH}")
 
-# Load model on startup
+    if not os.path.exists(METRICS_PATH):
+        raise FileNotFoundError(
+            f"metrics.json not found at {METRICS_PATH}. "
+            "Run train_model.ipynb first to generate it."
+        )
+    with open(METRICS_PATH) as f:
+        model_metrics = json.load(f)
+    print(f"✓ Metrics loaded from {METRICS_PATH}: {model_metrics}")
+
+
 @app.on_event("startup")
-async def startup_event():
-    """Initialize the application on startup."""
-    try:
-        load_model()
-        print("FastAPI server started successfully!")
-    except Exception as e:
-        print(f"Error during startup: {e}")
-        raise
+async def startup_event() -> None:
+    load_artifacts()
+    print("FastAPI server ready.")
 
-@app.get("/health", response_model=HealthResponse)
-async def health_check():
-    """
-    Health check endpoint to verify the API is running.
-    
-    Returns:
-        Dict with status and message
-    """
-    return HealthResponse(
-        status="ok",
-        message="Kyphosis Prediction API is running"
-    )
 
-@app.post("/predict", response_model=PredictionResponse)
-async def predict_kyphosis(request: PredictionRequest):
-    """
-    Predict kyphosis based on patient data.
-    
-    Args:
-        request: PredictionRequest with age, number, and start values
-        
-    Returns:
-        PredictionResponse with prediction and confidence
-        
-    Raises:
-        HTTPException: If model is not loaded or prediction fails
-    """
-    if model is None:
-        raise HTTPException(
-            status_code=500,
-            detail="Model not loaded. Please check server logs."
-        )
-    
-    try:
-        # Prepare input data
-        input_data = np.array([[request.age, request.number, request.start]])
-        
-        # Make prediction
-        prediction_proba = model.predict_proba(input_data)[0]
-        prediction_class = model.predict(input_data)[0]
-        
-        # Convert prediction to string
-        prediction_str = "present" if prediction_class == 1 else "absent"
-        
-        # Calculate confidence (probability of predicted class)
-        confidence = float(max(prediction_proba))
-        
-        return PredictionResponse(
-            prediction=prediction_str,
-            confidence=confidence
-        )
-        
-    except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Prediction failed: {str(e)}"
-        )
-
-@app.get("/metrics", response_model=MetricsResponse)
-async def get_model_metrics():
-    """
-    Get model performance metrics.
-    
-    Returns:
-        MetricsResponse with accuracy, precision, recall, and F1-score
-    """
-    # These are the metrics from our trained model (from the training output)
-    return MetricsResponse(
-        accuracy=0.7750,
-        precision=0.50,
-        recall=0.40,
-        f1_score=0.44
-    )
-
-@app.get("/")
+# ── Endpoints ──────────────────────────────────────────────────────────────────
+@app.get("/", tags=["Info"])
 async def root():
-    """
-    Root endpoint with basic API information.
-    
-    Returns:
-        Dict with API information
-    """
     return {
         "message": "Kyphosis Prediction API",
         "version": "1.0.0",
         "endpoints": {
-            "health": "/health",
-            "predict": "/predict",
-            "docs": "/docs"
+            "health":  "/health",
+            "predict": "/predict  (POST)",
+            "metrics": "/metrics",
+            "docs":    "/docs",
         },
-        "description": "Submit patient data to /predict endpoint to get kyphosis prediction"
     }
 
+
+@app.get("/health", response_model=HealthResponse, tags=["Info"])
+async def health_check():
+    return HealthResponse(status="ok", message="Kyphosis Prediction API is running")
+
+
+@app.post("/predict", response_model=PredictionResponse, tags=["Prediction"])
+async def predict_kyphosis(request: PredictionRequest):
+    """
+    Predict kyphosis risk from surgical parameters.
+
+    Returns `prediction` ("present" / "absent") and `confidence` (0–1).
+    """
+    if model is None:
+        raise HTTPException(status_code=503, detail="Model not loaded. Check server logs.")
+
+    try:
+        features = np.array([[request.age, request.number, request.start]])
+        pred_class = int(model.predict(features)[0])
+        pred_proba = model.predict_proba(features)[0]
+
+        prediction = "present" if pred_class == 1 else "absent"
+        confidence = float(max(pred_proba))
+
+        return PredictionResponse(prediction=prediction, confidence=confidence)
+
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Prediction failed: {exc}") from exc
+
+
+@app.get("/metrics", response_model=MetricsResponse, tags=["Info"])
+async def get_model_metrics():
+    """Return real model performance metrics loaded from metrics.json."""
+    if model_metrics is None:
+        raise HTTPException(status_code=503, detail="Metrics not loaded. Check server logs.")
+    return MetricsResponse(**model_metrics)
+
+
+# ── Entry point ────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
-    import uvicorn
     import multiprocessing
-    
-    # Required for Windows compatibility with multiprocessing
-    multiprocessing.freeze_support()
-    
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    import uvicorn
+
+    multiprocessing.freeze_support()   # required for Windows cx_Freeze / PyInstaller
+    uvicorn.run(app, host="127.0.0.1", port=8000)
